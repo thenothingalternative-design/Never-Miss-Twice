@@ -1,241 +1,544 @@
-import React, { useEffect, useState } from 'react';
-import { Platform, Pressable, SafeAreaView, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
+import { useEffect } from 'react'; 
+import { View, Text } from 'react-native';
+import { useState } from 'react';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as Notifications from 'expo-notifications';
+import { Platform } from 'react-native'; 
+import { TextInput, ScrollView } from 'react-native';
+import { Pressable, StyleSheet } from 'react-native';
 
-// Types 
-type Status = 'full' | 'tiny' | 'micro' | 'miss';
-type Energy = 0 | 1 | 2; // low, okay, high
-interface DayEntry { status?: Status; energy?: Energy }
-type Logs = Record<string, DayEntry>; // YYYY-MM-DD
-interface Config { name: string; full: string; tiny: string; micro: string; time: string }
-interface Data { config: Config; startDate: string; logs: Logs }
+const colors = {
+    bg: '#fafafa', text: '#1b1b1b', muted: '#6b6b6b',
+    primary: '#2e7d32', gray: '#e0e0e0', card: '#ffffff', danger: '#c62828',
+};
 
-// Dates 
-const pad = (n: number) => String(n).padStart(2, '0');
-const toKey = (d: Date) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-const fromKey = (key: string) => { const [y, m, d] = key.split('-').map(Number); return new Date(y, m - 1, d); };
-const addDays = (d: Date, n: number) => { const r = new Date(d); r.setDate(r.getDate() + n); return r; };
-const startOfToday = () => { const t = new Date(); t.setHours(0, 0, 0, 0); return t; };
-
-// Scoring 
-const POINTS = { full: 1, tiny: 0.6, micro: 0.4 };
-const REBOUND_BONUS = 0.25;     
-const LOW_ENERGY_BONUS = 0.2;   
-const DOUBLE_MISS_PENALTY = 0.5; 
-
-
-function score(startDate: string, logs: Logs, windowStart: Date): number {
-  const today = startOfToday();
-  let earned = 0, expected = 0, previousMissed = false;
-  for (let date = fromKey(startDate); date <= today; date = addDays(date, 1)) {
-    const key = toKey(date);
-    const { status, energy } = logs[key] ?? {};
-    if (!status && key === toKey(today)) continue; 
-    const counts = date >= windowStart;
-    if (!status || status === 'miss') {
-      if (counts) expected += previousMissed ? 1 + DOUBLE_MISS_PENALTY : 1;
-      previousMissed = true;
-      continue;
-    }
-    if (counts) {
-      earned += POINTS[status] + (previousMissed ? REBOUND_BONUS : 0) + (energy === 0 ? LOW_ENERGY_BONUS : 0);
-      expected += 1;
-    }
-    previousMissed = false;
-  }
-  return expected === 0 ? 100 : Math.min(100, Math.round((earned / expected) * 100));
-}
-
-// Notifications 
 Notifications.setNotificationHandler({
-  handleNotification: async () => ({ shouldShowAlert: true, shouldShowBanner: true, shouldShowList: true, shouldPlaySound: false, shouldSetBadge: false }),
+    handleNotification: async () => ({
+        shouldShowBanner: true, 
+        shouldShowList: true, 
+        shouldPlaySound: false, 
+        shouldSetBadge: false,
+    }),
 });
 
-async function scheduleDailyReminder(time: string) {
-  try {
-    if (Platform.OS === 'android') {
-      await Notifications.setNotificationChannelAsync('default', { name: 'default', importance: Notifications.AndroidImportance.DEFAULT });
-    }
-    const permission = await Notifications.requestPermissionsAsync();
-    if (!permission.granted) return;
-    await Notifications.cancelAllScheduledNotificationsAsync();
+type Status = 'full' | 'tiny' | 'micro' | 'miss' | 'pause' ; 
+type Energy = 0 | 1 | 2; 
+interface Entry { status?: Status; energy?: Energy; reason?: string} 
+type Logs = Record <string, Entry>; 
+type Screen = 'today' | 'progress';
+
+interface Config { 
+    name: string; time: string; start: string, rest: number[], full: string, tiny: string, micro: string, level: 'tiny' | 'micro'
+}
+interface Result {
+    done: number; expected: number; score: number 
+}
+interface Data { cfg: Config | null; logs: Logs}
+
+async function scheduleReminder(time: string, name: string): Promise<void> {
     const [hour, minute] = time.split(':').map(Number);
+    await Notifications.cancelAllScheduledNotificationsAsync();
+    if (Platform.OS === 'android') {
+        await Notifications.setNotificationChannelAsync('default', {
+            name: 'default', 
+            importance: Notifications.AndroidImportance.DEFAULT,
+        });
+    }
+    const { status } = await Notifications.requestPermissionsAsync();
+    if (status !== 'granted') return;
+
     await Notifications.scheduleNotificationAsync({
-      content: { title: 'Good Morning', body: 'Time for your habit. Even the tiny version counts.' },
-      trigger: { type: Notifications.SchedulableTriggerInputTypes.DAILY, hour: hour || 8, minute: minute || 0 },
-    });
-  } catch (error) {
-    console.warn('Could not schedule reminder', error);
-  }
+    content: { title: name, body: 'Two minutes is enough'},
+    trigger: {
+        type: Notifications.SchedulableTriggerInputTypes.DAILY,
+        hour: hour,
+        minute: minute,
+        },
+    })
 }
 
-// Small UI 
-const Button = ({ label, onPress, disabled }: { label: string; onPress: () => void; disabled?: boolean }) => (
-  <Pressable onPress={onPress} disabled={disabled} style={[styles.button, disabled && { opacity: 0.4 }]}>
-    <Text style={styles.buttonText}>{label}</Text>
-  </Pressable>
-);
-
-const Chip = ({ label, selected, onPress }: { label: string; selected: boolean; onPress: () => void }) => (
-  <Pressable onPress={onPress} style={[styles.chip, selected && styles.chipSelected]}>
-    <Text style={{ color: selected ? '#fff' : '#1b5e20' }}>{label}</Text>
-  </Pressable>
-);
-
-// Onboarding 
-function Onboarding({ onDone }: { onDone: (config: Config) => void }) {
-  const [page, setPage] = useState(0);
-  const [config, setConfig] = useState<Config>({ name: '', full: '', tiny: '', micro: '', time: '08:00' });
-
-  const field = (key: keyof Config, label: string) => (
-    <>
-      <Text style={styles.label}>{label}</Text>
-      <TextInput style={styles.input} value={config[key]} onChangeText={text => setConfig({ ...config, [key]: text })} />
-    </>
-  );
-
-  return (
-    <SafeAreaView style={styles.screen}>
-      <ScrollView contentContainerStyle={styles.content}>
-        {page === 0 ? (
-          <>
-            <Text style={styles.title}> NO MORE HABIT STREAKS.</Text>
-            <Text style={styles.body}>
-              Missing a day doesn't reset your progress. Instead, your score just dips a little, and bouncing back tomorrow earns it back.
-            </Text>
-            <Button label="Continue" onPress={() => setPage(1)} />
-          </>
-        ) : (
-          <>
-            <Text style={styles.title}>Set up your habit</Text>
-            {field('name', 'Habit name')}
-            {field('full', 'Full version (e.g. Read 10 pages)')}
-            {field('tiny', 'Tiny version (e.g. Read 1 page)')}
-            {field('micro', 'Micro version (e.g. Open the book)')}
-            {field('time', 'Daily reminder time (HH:MM)')}
-            <Button label="Start" disabled={!config.name || !config.full || !config.tiny || !config.micro} onPress={() => onDone(config)} />
-          </>
-        )}
-      </ScrollView>
-    </SafeAreaView>
-  );
+function baseWeight(status: Status): number { 
+    switch(status){
+        case 'full': 
+            return 1; 
+        case 'tiny': 
+            return 0.6;
+        case 'micro':
+            return 0.4;
+        case 'miss':
+            return 0;
+        case 'pause':
+            return 0;
+    }
 }
 
-// ---------------- Main -------------------
-//
-//
-//
-//------------------------------------------
-const STORAGE_KEY = 'habit-minimal-1';
-const ENERGY_LABELS = ['Low', 'Okay', 'High'];
-const STATUS_CYCLE: (Status | undefined)[] = [undefined, 'full', 'tiny', 'micro', 'miss'];
-const STATUS_COLORS: Record<Status, string> = { full: '#2e7d32', tiny: '#81c784', micro: '#c8e6c9', miss: '#eef6ee' };
-const CALENDAR_DAYS = 30;
+function toKey(d: Date): string {
+    let year = d.getFullYear(); 
+    let month = d.getMonth() + 1; 
+    let date = d.getDate(); 
+    //let day = d.getDay(); 
 
-export default function App() {
-  const [data, setData] = useState<Data | null>(null);
-  const [isLoaded, setIsLoaded] = useState(false);
+    const mm = String(month).padStart(2, '0'); 
+    const dd = String(date).padStart(2, '0'); 
 
-  useEffect(() => {
-    AsyncStorage.getItem(STORAGE_KEY).then(stored => {
-      if (stored) setData(JSON.parse(stored) as Data);
-      setIsLoaded(true);
-    });
-  }, []);
+    const paddedD = `${year}-${mm}-${dd}`; 
+    return paddedD; 
+}
 
-  const reminderTime = data?.config.time;
-  useEffect(() => {
-    if (reminderTime) scheduleDailyReminder(reminderTime);
-  }, [reminderTime]);
+function fromKey(key: string): Date { 
+    const [y, m, day] = key.split('-').map(Number); 
+    const d1 = new Date(y, m - 1, day); 
+    return d1;  
+}
 
-  const save = (newData: Data) => {
-    setData(newData);
-    AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(newData));
-  };
+function addDays(key: string, n: number): string { 
+    const unkeyed = fromKey(key); 
+    const next = new Date(unkeyed); 
+    next.setDate(next.getDate() + n); 
+    const rekeyed = toKey(next); 
+    return rekeyed; 
+}
 
-  if (!isLoaded) return null;
-  if (!data) {
-    return <Onboarding onDone={config => save({ config, startDate: toKey(addDays(new Date(), -10)), logs: {} })} />;
-  }
+const daysBetween= (a: string, b: string): number => {
+    const ms = fromKey(b).getTime() - fromKey(a).getTime();
+    const days = Math.round(ms / 86400000);   
+    return days; 
+}
+/*
+console.log(toKey(new Date(2026, 10, 4))); 
+console.log(toKey(new Date(2026, 2, 5))); 
+console.log(fromKey('2026-11-4')); 
+console.log(fromKey('2026-02-05')); 
+console.log(addDays('2026-11-30', 1)); 
+console.log(addDays('2026-11-30', -1)); 
+console.log(addDays('2026-11-30', 0)); 
+*/ 
 
-  const { config, startDate, logs } = data;
-  const today = startOfToday();
-  const todayKey = toKey(today);
-  const energy: Energy = logs[todayKey]?.energy ?? 1;
+function isRestDay(key: string, rest: number[]): boolean { 
+    const givenDay = fromKey(key); 
+    const givenWeekday = givenDay.getDay(); 
+    return rest.includes(givenWeekday); 
+}
 
-  const updateDay = (key: string, changes: Partial<DayEntry>) =>
-    save({ ...data, logs: { ...logs, [key]: { ...logs[key], ...changes } } });
+function lastDays(endKey: string, count: number): string[] {
+    const out: string[] = []; 
+    for (let i=0; i< count; i++) {
+        out.push(addDays(endKey, i -(count-1) ))
+    }
+    return out; 
+}
 
-  const cycleDay = (key: string) => {
-    const next = STATUS_CYCLE[(STATUS_CYCLE.indexOf(logs[key]?.status) + 1) % STATUS_CYCLE.length];
-    updateDay(key, { status: next });
-  };
+function describe({ status, energy}: Entry): string {
+    return `${status ?? 'none'} energy ${energy ?? 'none'}`
+}
 
-  const firstDay = addDays(today, -(CALENDAR_DAYS - 1));
-  const calendarCells: (Date | null)[] = [
-    ...Array<null>(firstDay.getDay()).fill(null),
-    ...Array.from({ length: CALENDAR_DAYS }, (_, i) => addDays(firstDay, i)),
-  ];
+function patchEntry(logs: Logs, key: string, patch: Entry): Logs { 
+    const logs1: Logs = { 
+        ...logs, [key]: { ... logs[key], ...patch}
+    }
+    return logs1; 
+}
 
-  return (
-    <SafeAreaView style={styles.screen}>
-      <ScrollView contentContainerStyle={styles.content}>
-        <Text style={styles.title}>{config.name}</Text>
+function compute(logs: Logs, cfg: Config, endKey: string, days: number): Result {
+    const out: string[] = lastDays(endKey, days)
+    let expected: number = 0;
+    let prevMissed= false; 
+    let tinyRun = 0; 
+    let done: number = 0;
+    for (let i = 0; i < days; i++){
+        const date = out[i]; 
+        const status = logs[date]?.status; 
+        if (out[i] < cfg.start || isRestDay(out[i], cfg.rest) || out[i] === endKey && status === undefined || status === 'pause'){
+            continue;
+        } else {
+            expected += 1; 
+            const missed = status === undefined || status === 'miss'; 
+            if (missed) {
+                tinyRun = 0; 
+                if (prevMissed === false) {
+                    prevMissed = true; 
+                } else { 
+                    expected += 0.5;    
+                    prevMissed = true;                 
+                }
+            } else {
+                let weight = baseWeight(status); 
+                if (status === 'tiny'){
+                    weight = Math.max(0.3, 0.6 - 0.05 * tinyRun)
+                    } 
+                if (prevMissed){
+                        weight += 0.25; 
+                    } 
+                if (logs[date]?.energy === 0){
+                        weight += 0.2
+                } 
+                done += weight; 
+                prevMissed = false; 
+                tinyRun = status === 'tiny' ? tinyRun + 1 : 0; 
+            }
+        }
+    } 
+    let score = 0; 
+    if (expected === 0){
+        score = 0; 
+    } else {
+        score = done / expected
+    }
+    return {done, expected, score}
+}
 
-        <View style={styles.card}>
-          <Text style={styles.score}>{score(startDate, logs, addDays(today, -29))}%</Text>
-          <Text style={styles.body}>Last 30 days · All-time {score(startDate, logs, fromKey(startDate))}%</Text>
+function missStreak(logs: Logs, cfg: Config, today: string): number {
+    let date = today;
+    let missedStreak = 0;
+    while (true) {
+        date = addDays(date, -1); 
+        if (date < cfg.start) break; 
+        if (logs[date]?.status === 'pause' || isRestDay(date, cfg.rest)) {
+            continue; 
+        } else if (logs[date]?.status === undefined || logs[date]?.status === 'miss') {
+            missedStreak += 1; 
+        } else {
+            break;
+        }
+    }
+    return missedStreak; 
+}
+
+async function saveData(data: Data): Promise<void> {
+    await AsyncStorage.setItem('data', JSON.stringify(data)); 
+}
+
+async function loadData(): Promise<Data> {
+    const storedData = await AsyncStorage.getItem('data'); 
+    if (storedData === null) return { cfg: null, logs: {}}; 
+    try{
+        return JSON.parse(storedData)
+    } catch {
+        return { cfg: null, logs: {}}; }
+}
+
+interface EnergyPickerProps {
+    value?: Energy 
+    onPick: (energy: Energy) => void; 
+}
+
+function EnergyPicker({value, onPick}: EnergyPickerProps) {
+    const levels: Energy[] = [0, 1, 2]; 
+    return (
+        <View style= {styles.row}>
+            {levels.map(level => (
+                <Btn key={level} title={`Level ${level}`} onPress={() => (
+                    onPick(level))} />
+                ))}
+            <Text style={styles.body}>Energy: {value ?? 'none'}</Text>
         </View>
+    ); 
+}
 
-        <Text style={styles.label}>Energy today</Text>
-        <View style={styles.row}>
-          {ENERGY_LABELS.map((label, index) => (
-            <Chip key={label} label={label} selected={energy === index} onPress={() => updateDay(todayKey, { energy: index as Energy })} />
-          ))}
-        </View>
+const demoCfg: Config = {
+    name: 'Demo', time: '08:00', start: '2026-11-01', rest: [],
+    full: '', tiny: '', micro: '', level: 'tiny',
+};
+    
+function demoLogs(missed: boolean): Logs { 
+    if (missed) {
+        return {
+            ['2026-11-01']: {status: 'full'}, 
+            ['2026-11-02']: {status: 'full'}, 
+            ['2026-11-03']: {status: 'miss'}, 
+            ['2026-11-04']: {status: 'tiny'},
+            ['2026-11-05']: {status: 'full'}
+        }
+    } 
+    return {
+        ['2026-11-01']: {status: 'full'}, 
+        ['2026-11-02']: {status: 'full' }, 
+        ['2026-11-03']: {status: 'full'}, 
+        ['2026-11-04']: {status: 'full'},
+        ['2026-11-05']: {status: 'full'}
+    }
+}
 
-        <Button label={`Full: ${config.full}`} onPress={() => updateDay(todayKey, { status: 'full', energy })} />
-        <Button label={`Tiny: ${config.tiny}`} onPress={() => updateDay(todayKey, { status: 'tiny', energy })} />
-        <Button label={`Micro: ${config.micro}`} onPress={() => updateDay(todayKey, { status: 'micro', energy })} />
-        <Text style={styles.body}>Today: {logs[todayKey]?.status ?? 'not logged yet'}</Text>
+interface OnboardingProps { onDone: (cfg: Config) => void }
 
-        <View style={styles.calendar}>
-          {calendarCells.map((date, index) => {
-            const key = date ? toKey(date) : '';
-            const isInRange = !!date && key >= startDate && date <= today;
-            const status = isInRange ? logs[key]?.status : undefined;
-            return (
-              <Pressable
-                key={index}
-                disabled={!isInRange}
-                onPress={() => cycleDay(key)}
-                style={[styles.cell, isInRange && styles.cellOutline, { backgroundColor: status ? STATUS_COLORS[status] : 'transparent' }]}
-              />
+function Onboarding({ onDone }: OnboardingProps) {
+    const [step, setStep]   = useState<'contract' | 'demo' | 'setup'>('contract');
+    const [name, setName]   = useState('');
+    const [full, setFull]   = useState('');
+    const [tiny, setTiny]   = useState('');
+    const [micro, setMicro] = useState('');
+    const [time, setTime]   = useState('');
+    const [rest, setRest]   = useState<number[]>([]);
+    const [error, setError] = useState('');
+    const [missed, setMissed] = useState(false); 
+    if (step === 'contract') {
+        return ( 
+        <View style={styles.screen}>
+            <Text style={styles.title}> Missing once is normal. The only rule I've got for you is to Never Miss Twice.</Text>
+            <Btn title="Aight I won't" onPress={() => setStep('setup')}/>
+        </View> );
+    }
+    const save = () => {
+        if (name.trim() === '') { setError('Name is required'); return; }
+        if (!/^\d{2}:\d{2}$/.test(time)) {
+            { setError('Invalid Time'); return; }
+        } 
+        const [hour, minute] = time.split(':').map(Number)
+        if (hour > 23 || hour < 0 || minute > 59 || minute < 0) {
+            { setError('Invalid Time'); return; }
+        }
+        setStep('demo'); 
+    };
+    if (step === 'demo') {
+        const {score, expected} = compute(demoLogs(missed), demoCfg, '2026-11-05', 5)
+        return ( 
+            <View style={styles.screen}> 
+                <Text style={styles.title}> A streak app would reset to 0 here. This app doesn't.</Text> 
+                <Text style={styles.title}> 5-day score: {expected === 0 ? '—' : `${Math.round(score * 100)}%`}</Text>
+                <Btn title={missed ? 'Undo' : 'Simulate a Missed Day'} onPress={() => setMissed(!missed)}/>
+                <Btn title="Start Tracking" onPress={() => onDone({ name, time, start: toKey(new Date()), rest, full, tiny, micro, level: 'tiny' })} />
+                <View style={styles.grid}>
+                    {lastDays('2026-11-05', 5).map(date => (
+                        <View key={date} style={[styles.cell, { backgroundColor: colorFor(demoLogs(missed)[date]?.status) }]} />
+                    ))}
+                </View>
+            </View>
             );
-          })}
+        }
+    return ( 
+        <ScrollView contentContainerStyle={styles.scroll}>
+            <Text style={styles.label}> Habit Name:</Text>
+            <TextInput style={styles.input} value={name} onChangeText={setName} placeholder="Habit Name" />
+            <Text style={styles.label}> Full Version:</Text>
+            <TextInput style={styles.input} value={full} onChangeText={setFull} placeholder="Full Version" />
+            <Text style={styles.label}> Tiny Version:</Text>
+            <TextInput style={styles.input} value={tiny} onChangeText={setTiny} placeholder="Tiny Version" />
+            <Text style={styles.label}> Micro Version:</Text>
+            <TextInput style={styles.input} value={micro} onChangeText={setMicro} placeholder="Micro Version" />
+            <Text style={styles.label}> Reminder Time:</Text>
+            <TextInput style={styles.input} value={time} onChangeText={setTime} placeholder="08:00" />
+            <Text style={styles.label}> Rest Days:</Text>
+            {['Sun','Mon','Tue','Wed','Thu','Fri','Sat'].map((label, i)=> (
+                <Btn light={!rest.includes(i)}
+                    key={label}
+                    title={rest.includes(i) ? `✓ ${label}` : label}
+                    onPress={() => setRest(
+                        rest.includes(i) ? rest.filter(x => x !== i) : [...rest, i]
+                    )}
+                />
+            ))}
+            {error !== '' && <Text style={styles.error}>{error}</Text>}
+            <Btn title="Save" onPress={save} />
+        </ScrollView>
+     );
+}
+
+interface TodayScreenProps {
+  cfg: Config;
+  logs: Logs;
+  today: string;
+  onUpdate: (date: string, patch: Entry) => void;
+}
+
+function TodayScreen({ cfg, logs, today, onUpdate }: TodayScreenProps) {
+    const yesterday = addDays(today, -1);
+    const needsCheckin =
+        yesterday >= cfg.start &&
+        !isRestDay(yesterday, cfg.rest) &&
+        logs[yesterday]?.status === undefined;
+
+    const downscaled = missStreak(logs, cfg, today) >= 2;
+    const { score, expected } = compute(logs, cfg, today, 30);
+    return (
+        <ScrollView>
+            {needsCheckin && (
+                <View style={styles.card}>
+                    <Text style={styles.title}>How did yesterday go?</Text>
+                    <Btn title={cfg.full} onPress={() => onUpdate(yesterday, { status: 'full' })} />
+                    <Btn title={cfg.tiny} onPress={() => onUpdate(yesterday, { status: 'tiny' })} />
+                    <Btn title={cfg.micro} onPress={() => onUpdate(yesterday, { status: 'micro' })} />
+                    <Btn title="Missed" onPress={() => onUpdate(yesterday, { status: 'miss' })} />
+                    <Btn title="Pause" onPress={() => onUpdate(yesterday, { status: 'pause' })} />
+                </View>
+            )}
+
+            <EnergyPicker value={logs[today]?.energy} onPick={n => onUpdate(today, { energy: n })} />
+
+            {downscaled ? (
+                <View>
+                    <Text>Two misses in a row. Let's make today tiny.</Text>
+                    <Btn title={cfg.micro} onPress={() => onUpdate(today, { status: 'micro' })} />
+                </View>
+            ) : (
+                <View>
+                    <Btn title={cfg.full} onPress={() => onUpdate(today, { status: 'full' })} />
+                    <Btn title={cfg.tiny} onPress={() => onUpdate(today, { status: 'tiny' })} />
+                </View>
+            )}
+
+            <Text>{describe(logs[today] ?? {})}</Text>
+            <Text>30-day score: {expected === 0 ? '—' : `${Math.round(score * 100)}%`}</Text>
+        </ScrollView>
+    );
+}
+
+interface ProgressScreenProps {
+  cfg: Config; logs: Logs; today: string;
+  onUpdate: (date: string, patch: Entry) => void;
+}
+
+function colorFor(status?: Status): string {
+    if (status === 'full') return '#2e7d32';                      
+    if (status === 'tiny' || status === 'micro') return '#a5d6a7'; 
+    return '#e0e0e0';                                             
+}
+
+function ProgressScreen({ cfg, logs, today, onUpdate }: ProgressScreenProps) {
+    const [picked, setPicked] = useState<string | null>(null);
+    const recent = compute(logs, cfg, today, 30);
+    const allTime = compute(logs, cfg, today, daysBetween(cfg.start, today) + 1);
+    const dates = lastDays(today, 30);
+
+    const percentage = (result: Result): string =>
+        result.expected === 0 ? '—' : `${Math.round(result.score * 100)}%`;
+
+    const countOf = (status: Status): number =>
+        dates.filter(date => logs[date]?.status === status).length;
+
+    const isMissed = (date: string): boolean => {
+        const status = logs[date]?.status;
+        if (status === 'miss') return true;
+        return status === undefined && date < today && date >= cfg.start && !isRestDay(date, cfg.rest);
+    };
+    const missedCount = dates.filter(isMissed).length;
+
+    const choose = (status: Status) => {
+        if (picked === null) return;
+        onUpdate(picked, { status });
+        setPicked(null);
+    };
+
+    return (
+        <ScrollView>
+            <View style={styles.card}>
+                <Text style={styles.label}>Last 30 days</Text>
+                <Text style={styles.title}>{percentage(recent)}</Text>
+                <Text style={styles.label}>All time</Text>
+                <Text style={styles.title}>{percentage(allTime)}</Text>
+            </View>
+
+            <View style={styles.card}>
+                <Text style={styles.body}>Full: {countOf('full')}</Text>
+                <Text style={styles.body}>Tiny: {countOf('tiny')}</Text>
+                <Text style={styles.body}>Micro: {countOf('micro')}</Text>
+                <Text style={styles.body}>Missed: {missedCount}</Text>
+            </View>
+
+            <View style={styles.card}>
+                <Text style={styles.label}>Last 30 days (tap a day to change it)</Text>
+                <View style={styles.grid}>
+                    {dates.map(date => (
+                        <Pressable
+                            key={date}
+                            onPress={() => setPicked(date)}
+                            style={[styles.cell, { backgroundColor: colorFor(logs[date]?.status) }]}
+                        />
+                    ))}
+                </View>
+            </View>
+
+            {picked !== null && (
+                <View style={styles.card}>
+                    <Text style={styles.body}>{picked}</Text>
+                    <Btn title={cfg.full} onPress={() => choose('full')} />
+                    <Btn title={cfg.tiny} onPress={() => choose('tiny')} />
+                    <Btn title={cfg.micro} onPress={() => choose('micro')} />
+                    <Btn title="Missed" onPress={() => choose('miss')} light />
+                    <Btn title="Pause" onPress={() => choose('pause')} light />
+                    <Btn title="Cancel" onPress={() => setPicked(null)} light />
+                </View>
+            )}
+        </ScrollView>
+    );
+}
+
+interface BtnProps { title: string; onPress: () => void; light?: boolean }
+function Btn({ title, onPress, light }: BtnProps) {
+    return (
+        <Pressable onPress={onPress} style={[styles.btn, light && styles.btnLight]}>
+            <Text style={[styles.btnText, light && styles.btnTextDark]}>{title}</Text>
+        </Pressable>
+    );
+}
+
+export default function App() { 
+    const [data, setData] = useState<Data | null>(null); 
+    const today = toKey(new Date()); 
+    const [screen, setScreen] = useState<Screen>('today');
+
+    useEffect(() => {
+        async function init() {
+            const saved = await loadData();
+            setData(saved);
+        }
+        init();
+    }, []);
+    useEffect(() => {
+        if (data?.cfg)
+            scheduleReminder(data.cfg.time, data.cfg.name)
+    }, [data?.cfg]); 
+
+    if (data === null){
+        return(
+        <View style={styles.screen}>
+            <Text> Loading...</Text>
+        </View>);
+    }
+    if (data.cfg === null){
+        return(
+            <Onboarding onDone={cfg => { 
+                const next = {...data, cfg: cfg};
+                setData(next); 
+                saveData(next);
+            }} />
+        )
+    }
+    const update = (date: string, patch: Entry) => {
+        const next = patchEntry(data.logs, date, patch); 
+        setData({...data, logs:next}); 
+        saveData({...data, logs:next}); 
+    }   
+    
+    return (
+        <View style={styles.screen}>
+            <View style={styles.row}>
+                <Btn title="Today" onPress={() => setScreen('today')} light={screen !== 'today'} />
+                <Btn title="Progress" onPress={() => setScreen('progress')} light={screen !== 'progress'} />
+            </View>
+            {screen === 'today' && (
+                <TodayScreen cfg={data.cfg} logs={data.logs} today={today} onUpdate={update} />
+            )}
+            {screen === 'progress' && (
+                <ProgressScreen cfg={data.cfg} logs={data.logs} today={today} onUpdate={update} />
+            )}
         </View>
-        <Text style={styles.body}>Tap a day to correct it: full, tiny, micro, missed, or blank.</Text>
-      </ScrollView>
-    </SafeAreaView>
-  );
+    );
 }
 
 const styles = StyleSheet.create({
-  screen: { flex: 1, backgroundColor: '#f6fbf6', paddingTop: Platform.OS === 'android' ? 32 : 0 },
-  content: { padding: 20, gap: 12 },
-  title: { fontSize: 26, fontWeight: '700', color: '#1b5e20' },
-  body: { fontSize: 15, color: '#33403a' },
-  label: { fontSize: 13, color: '#5a6b60', marginTop: 4 },
-  score: { fontSize: 56, fontWeight: '800', color: '#2e7d32' },
-  input: { backgroundColor: '#fff', borderRadius: 10, padding: 12, borderWidth: 1, borderColor: '#c8e6c9', fontSize: 16 },
-  card: { backgroundColor: '#fff', borderRadius: 14, padding: 16, borderWidth: 1, borderColor: '#dcedc8' },
-  row: { flexDirection: 'row', gap: 8 },
-  button: { backgroundColor: '#2e7d32', borderRadius: 12, padding: 14, alignItems: 'center' },
-  buttonText: { color: '#fff', fontSize: 16, fontWeight: '600' },
-  chip: { paddingVertical: 8, paddingHorizontal: 14, borderRadius: 20, borderWidth: 1, borderColor: '#2e7d32', backgroundColor: '#fff' },
-  chipSelected: { backgroundColor: '#2e7d32' },
-  calendar: { flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginTop: 8 },
-  cell: { width: 38, height: 38, borderRadius: 8 },
-  cellOutline: { borderWidth: 1, borderColor: '#c8e6c9' },
+    screen: { flex: 1, backgroundColor: colors.bg, paddingTop: 60, paddingHorizontal: 16 },
+    scroll: { paddingTop: 60, paddingHorizontal: 16, paddingBottom: 40 },
+    title: { fontSize: 24, fontWeight: 'bold', color: colors.text, marginBottom: 8 },
+    label: { fontSize: 14, color: colors.muted, marginTop: 12, marginBottom: 4 },
+    body: { fontSize: 16, color: colors.text, marginVertical: 4 },
+    card: { backgroundColor: colors.card, borderRadius: 12, padding: 16, marginVertical: 8 },
+    input: { borderWidth: 1, borderColor: colors.gray, borderRadius: 8, padding: 10, backgroundColor: '#fff' },
+    row: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
+    btn: { backgroundColor: colors.primary, paddingVertical: 12, paddingHorizontal: 16, borderRadius: 10, marginVertical: 4 },
+    btnLight: { backgroundColor: colors.gray },
+    btnText: { color: '#fff', fontSize: 16, fontWeight: '600', textAlign: 'center' },
+    btnTextDark: { color: colors.text },
+    error: { color: colors.danger, marginVertical: 4 },
+    grid: { flexDirection: 'row', flexWrap: 'wrap', marginTop: 8 },
+    cell: { width: 24, height: 24, margin: 2, borderRadius: 4 },
 });
