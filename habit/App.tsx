@@ -146,9 +146,15 @@ function compute(logs: Logs, cfg: Config, endKey: string, days: number): Result 
     let tinyRun = 0; 
     let done: number = 0;
     for (let i = 0; i < days; i++){
-        const date = out[i]; 
-        const status = logs[date]?.status; 
-        if (out[i] < cfg.start || isRestDay(out[i], cfg.rest) || out[i] === endKey && status === undefined || status === 'pause'){
+        const date = out[i];
+        const status = logs[date]?.status;
+        const restUnlogged = isRestDay(date, cfg.rest) && (status === undefined || status === 'miss');
+        if (
+            (date < cfg.start && status === undefined) ||
+            restUnlogged ||
+            (date === endKey && status === undefined) ||
+            status === 'pause'
+        ) {
             continue;
         } else {
             expected += 1; 
@@ -396,7 +402,11 @@ function colorFor(status?: Status): string {
 function ProgressScreen({ cfg, logs, today, onUpdate }: ProgressScreenProps) {
     const [picked, setPicked] = useState<string | null>(null);
     const recent = compute(logs, cfg, today, 30);
-    const allTime = compute(logs, cfg, today, daysBetween(cfg.start, today) + 1);
+    const firstKey = Object.keys(logs).reduce(
+        (earliest, key) => (key < earliest ? key : earliest),
+        cfg.start
+    );    
+    const allTime = compute(logs, cfg, today, daysBetween(firstKey, today) + 1);    
     const dates = lastDays(today, 30);
 
     const percentage = (result: Result): string =>
